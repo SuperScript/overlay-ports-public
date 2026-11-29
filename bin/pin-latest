@@ -131,15 +131,24 @@ _changes() {
   | safe sort
 }
 
-#_# list <base>
+#_# list <base> [<repo>]
 #_#   Print a line for each pin in PINS whose commit differs from <base>.
 #_#   The format is <origin> <pinned version> <version> <commit>.
+#_#   With <repo>, leave out the pins that pin would hold.
 #_#
 do_list() {
-  test $# -eq 1 || usage "$0 list <base>"
+  test $# -ge 1 && test $# -le 2 || usage "$0 list <base> [<repo>]"
+  test $# -lt 2 || _repo list "${2%/}"
   _tmp
   _setup "${1%/}"
-  catch "$0: fatal:" _changes
+  catch "$0: fatal:" _changes > "${tmp}/all" || exit
+  if test $# -lt 2
+  then
+    cat "${tmp}/all"
+  else
+    _valid "${2%/}"
+    cat "${tmp}/changes"
+  fi
 }
 
 # _current
