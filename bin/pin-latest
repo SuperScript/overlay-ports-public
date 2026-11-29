@@ -1,5 +1,5 @@
 #!/bin/sh
-#_# pin-latest {list | check | pin | help} [args...]
+#_# pin-latest {list | check | names | pin | help} [args...]
 #_#   Pin the overlay ports in PINS to the FreeBSD ports commits that
 #_#   built their packages at a pkg repo.
 #_#
@@ -50,7 +50,10 @@ do_help() {
 # A commit of - marks an origin not yet pinned. Change lines, from list
 # and pin, hold: origin, pinned version, upstream version, upstream
 # commit, tab separated. Missing lines, from check, hold: package name,
-# missing package file name, tab separated.
+# missing package file name, tab separated. A pin is held when the
+# upstream package would change it but a dependency it records is not in
+# the repo; pin leaves a held pin and its port as they are, and check and
+# names ignore it, since its commit differs from upstream.
 
 # _tmp
 #   Make the temporary directory tmp, removed on exit.
@@ -139,14 +142,30 @@ do_list() {
   catch "$0: fatal:" _changes
 }
 
-# _missing repo
-#   Print the missing lines of the pinned packages in tmp/upstream and
-#   their dependencies against repo/All.
+# _current
+#   Write to tmp/current the origins of the pins whose commit equals
+#   tmp/upstream, and to tmp/upstream.current their catalogue lines.
+_current() {
+  safe jq -r '[.origin, .annotations.port_git_hash] | @tsv' \
+    "${tmp}/upstream" > "${tmp}/hashes"
+  safe awk -F '\t' '
+    FILENAME == ARGV[1] { hash[$1] = $2; next }
+    hash[$1] == $2 { print $1 }
+  ' "${tmp}/pins" "${tmp}/hashes" > "${tmp}/current"
+  safe jq -c --arg origins "$(cat "${tmp}/current")" '
+    ($origins | split("\n")) as $o
+    | select(.origin as $x | any($o[]; . == $x))
+  ' "${tmp}/upstream" > "${tmp}/upstream.current"
+}
+
+# _missing repo upstream self
+#   Print the missing lines of the packages in the catalogue file
+#   upstream, when self is yes, and their dependencies against repo/All.
 _missing() {
-  safe jq -r '.name as $n
-    | "\($n)\t\($n)-\(.version)",
+  safe jq -r --arg self "$3" '.name as $n
+    | (if $self == "yes" then "\($n)\t\($n)-\(.version)" else empty end),
       (.deps // {} | to_entries[] | "\($n)\t\(.key)-\(.value.version)")
-  ' "${tmp}/upstream" \
+  ' "$2" \
   | while IFS="$(printf '\t')" read -r name file
   do
     test -e "$1/All/${file}.pkg" || printf '%s\t%s\n' "${name}" "${file}"
@@ -156,7 +175,8 @@ _missing() {
 
 #_# check <base> <repo>
 #_#   Print a line for each pinned package at <base>, or dependency it
-#_#   records, whose exact version is not in <repo>/All.
+#_#   records, whose exact version is not in <repo>/All. Ignore a held
+#_#   pin, whose commit differs from <base>.
 #_#   The format is <package> <missing name-version>.
 #_#   Fail when any is missing.
 #_#
@@ -165,10 +185,25 @@ do_check() {
   _repo check "${2%/}"
   _tmp
   _setup "${1%/}"
-  catch "$0: fatal:" _missing "${2%/}" > "${tmp}/missing" || exit
+  _current
+  catch "$0: fatal:" _missing "${2%/}" "${tmp}/upstream.current" yes \
+    > "${tmp}/missing" || exit
   cat "${tmp}/missing"
   test -s "${tmp}/missing" && barf "${2%/}: missing packages"
   return 0
+}
+
+#_# names <base>
+#_#   Print the package name of each pin in PINS whose commit equals the
+#_#   one at <base>, one a line. A held pin is not printed.
+#_#
+do_names() {
+  test $# -eq 1 || usage "$0 names <base>"
+  _tmp
+  _setup "${1%/}"
+  _current
+  safe jq -r '.name' "${tmp}/upstream.current" > "${tmp}/names"
+  safe sort "${tmp}/names"
 }
 
 # _export origin commit
@@ -192,15 +227,44 @@ _repin() {
   ' "${tmp}/changes" "${tmp}/pins"
 }
 
-#_# pin <base>
+# _valid repo
+#   Write to tmp/changes each line of tmp/all whose package has every
+#   dependency it records in repo/All. Report each other as held.
+_valid() {
+  local origin old new commit
+  : > "${tmp}/changes"
+  while IFS="$(printf '\t')" read -r origin old new commit
+  do
+    safe jq -c --arg origin "${origin}" 'select(.origin == $origin)' \
+      "${tmp}/upstream" > "${tmp}/one"
+    catch "$0: fatal:" _missing "$1" "${tmp}/one" no \
+      > "${tmp}/gone" || exit
+    if test -s "${tmp}/gone"
+    then
+      shout "held ${origin} ${old} -> ${new}: missing" \
+        "$(cut -f 2 "${tmp}/gone" | paste -s -d ' ' -)"
+    else
+      printf '%s\t%s\t%s\t%s\n' "${origin}" "${old}" "${new}" "${commit}" \
+        >> "${tmp}/changes"
+    fi
+  done < "${tmp}/all"
+}
+
+#_# pin <base> <repo>
 #_#   Replace each pinned port whose commit differs from <base> with the
 #_#   port at that commit, update PINS, and print each as list does.
+#_#   Hold a pin, reporting it on standard error, when a dependency its
+#_#   package at <base> records is not in <repo>/All; the package itself
+#_#   need not be.
 #_#
 do_pin() {
-  test $# -eq 1 || usage "$0 pin <base>"
+  test $# -eq 2 || usage "$0 pin <base> <repo>"
+  _repo pin "${2%/}"
   _tmp
   _setup "${1%/}"
-  catch "$0: fatal:" _changes > "${tmp}/changes" || exit
+  catch "$0: fatal:" _changes > "${tmp}/all" || exit
+  test -s "${tmp}/all" || return 0
+  _valid "${2%/}"
   test -s "${tmp}/changes" || return 0
   local origin old new commit
   while IFS="$(printf '\t')" read -r origin old new commit
@@ -237,6 +301,6 @@ top="$(cd "$(dirname "$0")/.." && pwd)" || barf "cannot find overlay top"
 
 if test $# -lt 1
 then
-  usage "$0 {list | check | pin | help} [args...]"
+  usage "$0 {list | check | names | pin | help} [args...]"
 fi
 "do_$@"
